@@ -25,9 +25,18 @@ type FileInfo = { path: string; name: string; size: number; is_file: boolean };
 let state: AppState;
 let items: Item[] = [];
 const jobs = new Map<string, Job>();
-let filter: 'all' | 'mine' | 'new' = 'all';
+type View = 'recent' | 'others' | 'mine' | 'new';
+let view: View = 'recent';
+let coll: string | null = null; // collection key from the sidebar
 let query = '';
-const open = new Set<number>();
+const pref = <T extends string>(k: string, d: T): T => { try { return (localStorage.getItem(k) as T) || d; } catch { return d; } };
+const savePref = (k: string, v: string) => { try { localStorage.setItem(k, v); } catch { /* storage off */ } };
+let sort = pref<'newest' | 'name' | 'sender'>('sort', 'newest');
+let layout = pref<'list' | 'grid'>('layout', 'list');
+let showBackups = false;
+const openG = new Set<string>(); // expanded rows (group keys)
+const selected = new Set<string>(); // ticked rows (group keys)
+let skippedNote = '';
 const downloads = new Map<string, { bytes: number; total: number; path?: string; error?: string }>();
 const previews = new Map<string, string | null>();
 let online = true;
@@ -94,6 +103,28 @@ function when(iso: string | null): string {
   return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
 }
 
+/** Backup and lock files that tools write next to the real file (owner decision 1 Dec 2026: refused at upload, hidden in the list). */
+const isBackupName = (name: string) => /\.(bak|dwl2?|sv\$|ac\$|tmp|blend[12])$/i.test(name) || /^~\$/.test(name);
+const extOf = (name: string) => ((name.match(/\.([A-Za-z0-9$]{1,8})$/)?.[1]) ?? '').toUpperCase();
+function extClass(ext: string): string {
+  if (['DWG', 'DXF', 'DWF'].includes(ext)) return 'cad';
+  if (ext === 'PDF') return 'pdf';
+  if (['PNG', 'JPG', 'JPEG', 'WEBP', 'TIF', 'TIFF', 'BMP', 'EXR', 'HDR', 'PSD', 'GIF'].includes(ext)) return 'img';
+  if (['BLEND', 'SKP', '3DM', 'MAX', 'FBX', 'OBJ', 'GLB', 'GLTF', '3DS', 'C4D', 'STL', 'STEP', 'STP'].includes(ext)) return 'model';
+  return 'other';
+}
+const extBadge = (ext: string) => (ext ? `<span class="ext ${extClass(ext)}">${esc(ext)}</span>` : '');
+
+/** Collections in the sidebar come from the item name: "23.414 SIDE TABLE" → 23.414, "PA-104" → PA. */
+const KNOWN_COLLECTIONS: Record<string, string> = { DH: 'Doheny', CA: 'Calabasas', PA: 'Palisades', BW: 'Beechwood', ZA: 'Zuma', SL: 'Silver Lake' };
+function collectionOf(code: string): { key: string; label: string } {
+  let m = code.match(/^(\d{2}\.\d{3})\b/);
+  if (m) return { key: m[1], label: m[1] };
+  m = code.match(/^([A-Za-z]{2})[-\s]?\d{3}\b/);
+  if (m) { const k = m[1].toUpperCase(); return { key: k, label: KNOWN_COLLECTIONS[k] ? `${k} · ${KNOWN_COLLECTIONS[k]}` : k }; }
+  return { key: 'other', label: 'Other' };
+}
+
 const ICON = {
   upload: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4M6 10l6-6 6 6M5 20h14"/></svg>',
   down: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12M6 10l6 6 6-6M5 20h14"/></svg>',
@@ -102,6 +133,16 @@ const ICON = {
   chev: '<svg class="icon chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>',
   photo: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-9 9"/></svg>',
   file: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg>',
+  dots: '<svg class="icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="12" cy="19" r="1.7"/></svg>',
+  clock: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+  users: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.5a3.5 3.5 0 0 1 0 7M18 14a6 6 0 0 1 3.5 6"/></svg>',
+  send: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 3 10 14M21 3l-7 18-4-7-7-4z"/></svg>',
+  inbox: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 13h5l2 3h4l2-3h5M5 5h14l2 8v6H3v-6z"/></svg>',
+  folder: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+  list: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01"/></svg>',
+  grid: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>',
+  search: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
+  x: '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>',
 };
 
 // ---------- per-person status ----------
@@ -121,6 +162,53 @@ function itemStatus(it: Item): { label: string; cls: string; isNew: boolean; uns
   if (seen.has(latest.id)) return { label: 'Not downloaded', cls: 'plain', isNew: true, unseen: false };
   if (it.versions.some((v) => v.status === 'done' && hasMine(v))) return { label: 'New revision', cls: 'rev', isNew: true, unseen: true };
   return { label: 'New', cls: 'new', isNew: true, unseen: true };
+}
+
+// ---------- groups: one row per item name, every file type of that name inside ----------
+type Group = {
+  key: string; code: string; coll: { key: string; label: string }; items: Item[]; latest: Version; at: string;
+  status: ReturnType<typeof itemStatus>; exts: string[]; versions: number; mine: boolean;
+};
+const vAt = (v: Version) => v.done_at ?? v.started_at;
+const activeVersions = (it: Item) => it.versions.filter((v) => v.status === 'done' || v.status === 'uploading');
+const latestFile = (it: Item) => latestDone(it) ?? uploadingV(it);
+const groupKey = (code: string) => code.trim().toLowerCase();
+
+function buildGroups(): { groups: Group[]; hidden: number } {
+  const map = new Map<string, Item[]>();
+  let hidden = 0;
+  for (const it of items) {
+    const lf = latestFile(it);
+    if (!lf || !activeVersions(it).length) continue;
+    if (isBackupName(lf.original_name || lf.name) && !showBackups) { hidden++; continue; }
+    const k = groupKey(it.code);
+    map.set(k, [...(map.get(k) ?? []), it]);
+  }
+  const groups: Group[] = [];
+  for (const [key, its] of map) {
+    const all = its.flatMap(activeVersions);
+    const latest = all.reduce((a, b) => (vAt(b) > vAt(a) ? b : a));
+    const sts = its.map(itemStatus);
+    const unseen = sts.find((x) => x.unseen);
+    const status = sts.find((x) => x.cls === 'busy') ?? unseen ?? (sts.some((x) => x.isNew) ? sts.find((x) => x.isNew)! : itemStatus(its.find((i) => i.versions.includes(latest))!));
+    const exts = [...new Set(its.map((i) => extOf(latestFile(i)!.original_name || latestFile(i)!.name)).filter(Boolean))];
+    groups.push({
+      key, code: its[0].code, coll: collectionOf(its[0].code), items: its.sort((a, b) => vAt(latestFile(b)!).localeCompare(vAt(latestFile(a)!))),
+      latest, at: vAt(latest), status, exts, versions: all.filter((v) => v.status === 'done').length, mine: all.some((v) => v.device_id === me()),
+    });
+  }
+  return { groups, hidden };
+}
+
+function dateBucket(iso: string): string {
+  const d = new Date(iso); const now = new Date();
+  const day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const diff = Math.round((day(now) - day(d)) / 86_400_000);
+  if (diff <= 0) return 'Today';
+  if (diff === 1) return 'Yesterday';
+  if (diff < 7) return 'Earlier this week';
+  if (d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear()) return 'Earlier this month';
+  return d.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
 }
 
 // ---------- rendering ----------
@@ -157,40 +245,74 @@ function shell() {
       <button class="btn btn-ghost btn-sm" id="setbtn" aria-label="Settings">${ICON.gear}</button>
     </header>
     <div class="offline" id="offline" hidden>Not connected to the server. Uploads and history wait until the internet is back.</div>
-    <main class="main">
-      <div class="drop" id="drop" role="button" tabindex="0">
-        ${ICON.upload}<strong>Drag files here or click to choose</strong>
-        <span class="small muted">Renders, drawings, 3D models. Keep the file name or type a new one; the same name again becomes the next version.</span>
-      </div>
-      <div class="mini-sum" id="minisum"></div>
-      <div id="naming"></div>
-      <p class="section-title" id="jobs-title" hidden>Sent from this PC</p>
-      <div class="jobs" id="jobs"></div>
-      <div class="filters" role="toolbar" aria-label="Filter">
-        <button class="chip" data-f="all" aria-pressed="true">All</button>
-        <button class="chip" data-f="mine" aria-pressed="false">Sent by me</button>
-        <button class="chip" data-f="new" aria-pressed="false">Not downloaded yet <span id="newcount"></span></button>
-        <button class="btn btn-ghost btn-sm" id="seenall" hidden>Mark all as seen</button>
-        <input type="text" id="q" placeholder="Search DH-104, collection, name" aria-label="Search">
-      </div>
-      <div class="items" id="items"></div>
-    </main>
+    <div class="layout">
+      <nav class="side" id="side" aria-label="Files"></nav>
+      <main class="main" id="main">
+        <div class="drop" id="drop" role="button" tabindex="0">${ICON.upload}<strong>Drop files here</strong><span class="small muted">or click to choose</span></div>
+        <div class="mini-sum" id="minisum"></div>
+        <div class="toolbar" role="toolbar" aria-label="Find and arrange files">
+          <label class="search">${ICON.search}<input type="search" id="q" placeholder="Search files, codes, people" aria-label="Search files"></label>
+          <select id="sort" aria-label="Sort files">
+            <option value="newest">Newest first</option><option value="name">Name A–Z</option><option value="sender">Sender</option>
+          </select>
+          <div class="seg" role="group" aria-label="Layout">
+            <button class="btn btn-ghost btn-icon" id="lay-list" aria-label="List view" aria-pressed="true">${ICON.list}</button>
+            <button class="btn btn-ghost btn-icon" id="lay-grid" aria-label="Grid view" aria-pressed="false">${ICON.grid}</button>
+          </div>
+          <button class="btn btn-accent btn-sm" id="upbtn">${ICON.upload}<span>Upload</span></button>
+        </div>
+        <div id="naming"></div>
+        <p class="section-title" id="jobs-title" hidden>Sent from this PC</p>
+        <div class="jobs" id="jobs"></div>
+        <div class="selbar" id="selbar" hidden></div>
+        <div class="list-head"><h2 id="list-title">Recent</h2><span class="small muted" id="list-count"></span>
+          <button class="btn btn-ghost btn-sm" id="seenall" hidden>Mark all as seen</button></div>
+        <div class="items" id="items"></div>
+        <p class="small muted skipped" id="skipped" hidden></p>
+      </main>
+    </div>
+    <div class="menu" id="menu" role="menu" hidden></div>
+    <dialog id="details"></dialog>
     <dialog id="settings"></dialog>`;
-  (document.getElementById('drop') as HTMLElement).onclick = choose;
-  (document.getElementById('drop') as HTMLElement).onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); choose(); } };
+  const drop = document.getElementById('drop') as HTMLElement;
+  drop.onclick = choose;
+  drop.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); choose(); } };
+  (document.getElementById('upbtn') as HTMLElement).onclick = choose;
   (document.getElementById('setbtn') as HTMLElement).onclick = openSettings;
   (document.getElementById('minibtn') as HTMLElement).onclick = toggleMini;
-  document.querySelectorAll<HTMLButtonElement>('.chip').forEach((c) => (c.onclick = () => {
-    filter = c.dataset.f as typeof filter;
-    document.querySelectorAll('.chip').forEach((x) => x.setAttribute('aria-pressed', String(x === c)));
+  const so = document.getElementById('sort') as HTMLSelectElement;
+  so.value = sort;
+  so.onchange = () => { sort = so.value as typeof sort; savePref('sort', sort); renderItems(); };
+  const setLayout = (l: typeof layout) => {
+    layout = l; savePref('layout', l);
+    document.getElementById('lay-list')!.setAttribute('aria-pressed', String(l === 'list'));
+    document.getElementById('lay-grid')!.setAttribute('aria-pressed', String(l === 'grid'));
     renderItems();
-  }));
+  };
+  (document.getElementById('lay-list') as HTMLElement).onclick = () => setLayout('list');
+  (document.getElementById('lay-grid') as HTMLElement).onclick = () => setLayout('grid');
+  document.getElementById('lay-list')!.setAttribute('aria-pressed', String(layout === 'list'));
+  document.getElementById('lay-grid')!.setAttribute('aria-pressed', String(layout === 'grid'));
   (document.getElementById('seenall') as HTMLButtonElement).onclick = () => {
     const ids = items.filter((it) => itemStatus(it).unseen).map((it) => latestDone(it)!.id);
     markSeen(ids);
   };
-  (document.getElementById('q') as HTMLInputElement).oninput = (e) => { query = (e.target as HTMLInputElement).value.toLowerCase(); renderItems(); };
-  document.getElementById('items')!.addEventListener('click', onItemsClick);
+  (document.getElementById('q') as HTMLInputElement).oninput = (e) => { query = (e.target as HTMLInputElement).value.toLowerCase().trim(); renderItems(); };
+  const list = document.getElementById('items')!;
+  list.addEventListener('click', onItemsClick);
+  list.addEventListener('change', onItemsChange);
+  list.addEventListener('contextmenu', onItemsContext);
+  list.addEventListener('keydown', onItemsKey);
+  document.getElementById('side')!.addEventListener('click', onSideClick);
+  document.getElementById('selbar')!.addEventListener('click', onSelbarClick);
+  document.getElementById('skipped')!.addEventListener('click', (e) => {
+    if ((e.target as HTMLElement).closest('[data-showbak]')) { showBackups = !showBackups; renderItems(); }
+  });
+  document.getElementById('menu')!.addEventListener('click', onMenuClick);
+  document.getElementById('details')!.addEventListener('click', onItemsClick);
+  document.addEventListener('click', (e) => { if (!(e.target as HTMLElement).closest('#menu, [data-menu]')) closeMenu(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeMenu(); });
+  document.getElementById('main')!.addEventListener('scroll', closeMenu, { passive: true });
   document.getElementById('jobs')!.addEventListener('click', onJobsClick);
   renderWho();
 }
@@ -265,52 +387,158 @@ function dlView(id: string): string {
   return `<span class="small muted">${d.total ? `${Math.floor((d.bytes / d.total) * 100)}%` : mb(d.bytes)}</span>`;
 }
 
+const VIEWS: { id: View; label: string; icon: string }[] = [
+  { id: 'recent', label: 'Recent', icon: ICON.clock },
+  { id: 'others', label: 'From others', icon: ICON.users },
+  { id: 'mine', label: 'Sent by me', icon: ICON.send },
+  { id: 'new', label: 'Not downloaded', icon: ICON.inbox },
+];
+const inView = (g: Group, v: View) =>
+  v === 'recent' ? true : v === 'others' ? g.latest.device_id !== me() : v === 'mine' ? g.mine : g.status.isNew;
+
+function renderSide(groups: Group[]) {
+  const side = document.getElementById('side');
+  if (!side) return;
+  const colls = new Map<string, { label: string; n: number; at: string }>();
+  for (const g of groups) {
+    const c = colls.get(g.coll.key) ?? { label: g.coll.label, n: 0, at: '' };
+    c.n++; if (g.at > c.at) c.at = g.at;
+    colls.set(g.coll.key, c);
+  }
+  const ordered = [...colls.entries()].sort((a, b) => (a[0] === 'other' ? 1 : b[0] === 'other' ? -1 : b[1].at.localeCompare(a[1].at)));
+  const cnt = (v: View) => groups.filter((g) => inView(g, v)).length;
+  side.innerHTML = VIEWS.map((v) => {
+    const n = v.id === 'recent' ? 0 : cnt(v.id);
+    return `<button class="nav" data-view="${v.id}" aria-current="${view === v.id && !coll ? 'page' : 'false'}">${v.icon}<span class="ellipsis">${v.label}</span>${n && v.id !== 'mine' ? `<span class="count">${n}</span>` : ''}</button>`;
+  }).join('') + (ordered.length ? `<p class="side-title">Collections</p>${ordered.map(([k, c]) =>
+    `<button class="nav" data-coll="${esc(k)}" aria-current="${coll === k ? 'page' : 'false'}">${ICON.folder}<span class="ellipsis">${esc(c.label)}</span><span class="count">${c.n}</span></button>`).join('')}` : '');
+}
+
+function groupDl(g: Group): string {
+  const ids = g.items.map(latestDone).filter((v): v is Version => !!v).map((v) => v.id);
+  if (!ids.length) return '';
+  const ds = ids.map((i) => downloads.get(i)).filter(Boolean) as { bytes: number; total: number; path?: string; error?: string }[];
+  if (ds.length) {
+    const err = ds.find((d) => d.error);
+    if (err) return `<span class="small msg-err ellipsis" title="${esc(err.error)}">Download failed</span>`;
+    const done = ds.filter((d) => d.path);
+    if (done.length === ds.length) return `<button class="btn btn-sm" data-reveal="${esc(done[0].path)}">Show in folder</button>`;
+    const tot = ds.reduce((a, d) => a + d.total, 0), got = ds.reduce((a, d) => a + d.bytes, 0);
+    return `<span class="small muted">${tot ? `${Math.floor((got / tot) * 100)}%` : 'Downloading…'}</span>`;
+  }
+  return `<button class="btn btn-sm" data-dlg="${esc(g.key)}" aria-label="Download ${esc(g.code)}">${ICON.down}<span class="hide-sm">Download</span></button>`;
+}
+
+function thumbVersion(g: Group): Version | undefined {
+  const done = g.items.map(latestDone).filter((v): v is Version => !!v);
+  return done.find((v) => /\.(png|jpe?g|webp|pdf)$/i.test(v.original_name || v.name)) ?? done[0];
+}
+
+function metaLine(g: Group): string {
+  const l = g.latest;
+  return `${esc(l.by)} · ${when(vAt(l))} · ${g.exts.map(extBadge).join('')} ${vnum(l.version)}${l.note ? ` · ${esc(l.note)}` : ''}`;
+}
+
+function detailsHtml(g: Group): string {
+  return g.items.map((it) => {
+    const lf = latestFile(it)!;
+    return `<div class="ftype"><div class="ftype-head">${extBadge(extOf(lf.original_name || lf.name))}<span>${esc(kindLabel(it.kind))}</span></div>
+      ${activeVersions(it).map((v, i) => {
+        const takers = v.downloads.filter((d) => d.device_id !== v.device_id).map((d) => `${esc(d.by)} ${when(d.at)}`).join(', ');
+        const status = v.status === 'uploading' ? `<span class="pill busy">${Math.floor((v.progress / Math.max(1, v.size)) * 100)}%</span>` : i > 0 ? '<span class="pill plain">old</span>' : '';
+        return `<div class="ver"><span class="num">${vnum(v.version)}</span>
+          <div class="grow"><div class="ellipsis">${esc(v.note || v.original_name)} ${status}</div>
+          <div class="small muted ellipsis">${esc(v.by)} · ${when(vAt(v))} · ${mb(v.size)}${takers ? ` · downloaded by: ${takers}` : ''}</div></div>
+          ${v.status === 'done' ? `${v.link ? `<button class="btn btn-ghost btn-sm" data-link="${esc(v.link)}">Drive</button>` : ''}${downloads.has(v.id) ? dlView(v.id) : `<button class="btn btn-sm" data-dl="${v.id}">Download</button>`}` : ''}
+        </div>`;
+      }).join('')}</div>`;
+  }).join('');
+}
+
+let lastGroups: Group[] = [];
+
 function renderItems() {
   const box = document.getElementById('items');
   if (!box) return;
-  const visible = items.filter((it) => it.versions.some((v) => v.status === 'done' || v.status === 'uploading'));
-  const newCount = visible.filter((it) => itemStatus(it).isNew).length;
-  document.getElementById('newcount')!.textContent = newCount ? `(${newCount})` : '';
-  const unseenCount = visible.filter((it) => itemStatus(it).unseen).length;
+  const { groups, hidden } = buildGroups();
+  lastGroups = groups;
+  renderSide(groups);
+  for (const k of [...selected]) if (!groups.some((g) => g.key === k)) selected.delete(k);
+  const unseenCount = items.filter((it) => itemStatus(it).unseen).length;
   (document.getElementById('seenall') as HTMLButtonElement).hidden = unseenCount === 0;
-  const rows = visible.filter((it) => {
-    if (filter === 'mine' && !it.versions.some((v) => v.device_id === me())) return false;
-    if (filter === 'new' && !itemStatus(it).isNew) return false;
-    if (query && !`${it.code} ${kindLabel(it.kind)} ${it.versions.map((v) => `${v.by} ${v.original_name} ${v.note ?? ''}`).join(' ')}`.toLowerCase().includes(query)) return false;
-    return true;
-  });
+  let rows = groups.filter((g) => (coll ? g.coll.key === coll : inView(g, view)));
+  if (query) rows = rows.filter((g) => `${g.code} ${g.coll.label} ${g.exts.join(' ')} ${g.items.flatMap((it) => it.versions.map((v) => `${v.by} ${v.original_name} ${v.note ?? ''}`)).join(' ')}`.toLowerCase().includes(query));
+  rows.sort((a, b) => (sort === 'name' ? a.code.localeCompare(b.code) : sort === 'sender' ? a.latest.by.localeCompare(b.latest.by) || b.at.localeCompare(a.at) : b.at.localeCompare(a.at)));
+  document.getElementById('list-title')!.textContent = coll ? (groups.find((g) => g.coll.key === coll)?.coll.label ?? 'Collection') : VIEWS.find((v) => v.id === view)!.label;
+  document.getElementById('list-count')!.textContent = rows.length ? `${rows.length} item${rows.length === 1 ? '' : 's'}` : '';
+  const sk = document.getElementById('skipped')!;
+  sk.hidden = !hidden && !showBackups && !skippedNote;
+  sk.innerHTML = [skippedNote ? esc(skippedNote) : '', hidden || showBackups ? `${showBackups ? 'Backup files (.bak, .dwl) are shown.' : `${hidden} backup file${hidden === 1 ? '' : 's'} (.bak, .dwl) hidden.`} <button class="link" data-showbak>${showBackups ? 'Hide' : 'Show'}</button>` : ''].filter(Boolean).join(' ');
+  renderSelbar();
+  box.className = `items ${layout}`;
   if (!rows.length) {
-    box.innerHTML = `<div class="empty">${visible.length ? 'No files match this filter.' : 'No files yet. Drag a file into the box above to send the first one.'}</div>`;
+    box.innerHTML = groups.length
+      ? `<div class="empty">${query ? `Nothing matches “${esc(query)}”.` : view === 'new' && !coll ? 'Everything is downloaded.' : 'No files here.'}</div>`
+      : `<div class="empty first"><div class="drop-hint" data-pick>${ICON.upload}<strong>Send your first file</strong><span class="small muted">Drag renders, drawings or 3D models anywhere into this window, or click here to choose.</span></div></div>`;
     renderMiniSum();
     return;
   }
-  box.innerHTML = rows.map((it) => {
-    const latest = latestDone(it) ?? uploadingV(it)!;
-    const st = itemStatus(it);
-    const doneCount = it.versions.filter((v) => v.status === 'done').length;
-    const isOpen = open.has(it.id);
-    const head = `<div class="item-head" data-open="${it.id}">
-      <div class="thumb" data-thumb="${latestDone(it)?.id ?? ''}">${thumbFor(latestDone(it), it.kind)}</div>
-      <div class="grow">
-        <div class="item-title ellipsis">${esc(it.code)} · ${kindLabel(it.kind)} · ${vnum(latest.version)} <span class="v">${doneCount > 1 ? `${doneCount} versions` : ''}</span></div>
-        <div class="small muted ellipsis">${esc(latest.by)} · ${when(latest.done_at ?? latest.started_at)} · ${esc(latest.note || latest.original_name)}</div>
-      </div>
-      <span class="pill ${st.cls}">${esc(st.label)}</span>
-      ${latestDone(it) ? (downloads.has(latestDone(it)!.id) ? dlView(latestDone(it)!.id) : `<button class="btn btn-sm" data-dl="${latestDone(it)!.id}" aria-label="Download the latest version">${ICON.down}Download</button>`) : ''}
-      ${ICON.chev}
-    </div>`;
-    const vers = isOpen ? `<div class="versions">${it.versions.filter((v) => v.status === 'done' || v.status === 'uploading').map((v, i) => {
-      const takers = v.downloads.filter((d) => d.device_id !== v.device_id).map((d) => `${esc(d.by)} ${when(d.at)}`).join(', ');
-      const status = v.status === 'uploading' ? `<span class="pill busy">${Math.floor((v.progress / Math.max(1, v.size)) * 100)}%</span>` : i > 0 ? '<span class="pill plain">old</span>' : '';
-      return `<div class="ver"><span class="num">${vnum(v.version)}</span>
-        <div class="grow"><div class="ellipsis">${esc(v.note || v.original_name)} ${status}</div>
-        <div class="small muted ellipsis">${esc(v.by)} · ${when(v.done_at ?? v.started_at)} · ${mb(v.size)}${takers ? ` · downloaded by: ${takers}` : ''}</div></div>
-        ${v.status === 'done' ? `${v.link ? `<button class="btn btn-ghost btn-sm" data-link="${esc(v.link)}">Drive</button>` : ''}${downloads.has(v.id) ? dlView(v.id) : `<button class="btn btn-sm" data-dl="${v.id}">Download</button>`}` : ''}
+  const card = (g: Group) => {
+    const sel = selected.has(g.key);
+    const isOpen = openG.has(g.key);
+    const tv = thumbVersion(g);
+    const focus = focusVersion && g.items.some((it) => it.versions.some((v) => v.id === focusVersion));
+    if (layout === 'grid') {
+      return `<div class="tile ${sel ? 'sel' : ''} ${focus ? 'focus' : ''}" data-g="${esc(g.key)}">
+        <div class="tile-thumb" data-thumb="${tv?.id ?? ''}" data-details="${esc(g.key)}">${thumbFor(tv, g.items[0].kind)}${g.exts[0] ? `<span class="tile-ext">${esc(g.exts[0])}</span>` : ''}</div>
+        <input type="checkbox" class="pick tile-pick" data-sel="${esc(g.key)}" aria-label="Select ${esc(g.code)}" ${sel ? 'checked' : ''}>
+        <div class="tile-body" data-details="${esc(g.key)}">
+          <div class="item-title ellipsis" title="${esc(g.code)}">${esc(g.code)}</div>
+          <div class="small muted ellipsis">${esc(g.latest.by)} · ${when(g.at)}</div>
+          <div class="tile-foot">${g.exts.map(extBadge).join('')}<span class="pill ${g.status.cls}">${esc(g.status.label)}</span></div>
+        </div>
+        <button class="btn btn-ghost btn-icon tile-menu" data-menu="${esc(g.key)}" aria-label="More actions for ${esc(g.code)}" aria-haspopup="menu">${ICON.dots}</button>
       </div>`;
-    }).join('')}</div>` : '';
-    return `<div class="card item ${isOpen ? 'open' : ''} ${focusVersion && it.versions.some((v) => v.id === focusVersion) ? 'focus' : ''}" data-item="${it.id}">${head}${vers}</div>`;
-  }).join('');
+    }
+    return `<div class="row-wrap ${isOpen ? 'open' : ''} ${sel ? 'sel' : ''} ${focus ? 'focus' : ''}" data-g="${esc(g.key)}">
+      <div class="row" data-open="${esc(g.key)}" tabindex="0" role="button" aria-expanded="${isOpen}">
+        <input type="checkbox" class="pick" data-sel="${esc(g.key)}" aria-label="Select ${esc(g.code)}" ${sel ? 'checked' : ''}>
+        <div class="thumb" data-thumb="${tv?.id ?? ''}">${thumbFor(tv, g.items[0].kind)}</div>
+        <div class="grow">
+          <div class="item-title ellipsis">${esc(g.code)}${g.versions > 1 ? ` <span class="v">${g.versions} versions</span>` : ''}</div>
+          <div class="small muted ellipsis meta">${metaLine(g)}</div>
+        </div>
+        <span class="pill ${g.status.cls}">${esc(g.status.label)}</span>
+        ${groupDl(g)}
+        <button class="btn btn-ghost btn-icon" data-menu="${esc(g.key)}" aria-label="More actions for ${esc(g.code)}" aria-haspopup="menu">${ICON.dots}</button>
+      </div>
+      ${isOpen ? `<div class="versions">${detailsHtml(g)}</div>` : ''}
+    </div>`;
+  };
+  let html = '';
+  let bucket = '';
+  for (const g of rows) {
+    if (sort === 'newest') {
+      const b = dateBucket(g.at);
+      if (b !== bucket) { html += `${bucket ? '</div>' : ''}<h3 class="bucket">${esc(b)}</h3><div class="bucket-body">`; bucket = b; }
+    }
+    html += card(g);
+  }
+  if (sort === 'newest' && bucket) html += '</div>';
+  else if (sort !== 'newest') html = `<div class="bucket-body">${html}</div>`;
+  box.innerHTML = html;
   renderMiniSum();
+}
+
+function renderSelbar() {
+  const bar = document.getElementById('selbar');
+  if (!bar) return;
+  bar.hidden = selected.size === 0;
+  if (!selected.size) { bar.innerHTML = ''; return; }
+  bar.innerHTML = `<span><b>${selected.size}</b> selected</span>
+    <button class="btn btn-sm" data-act="dl-sel">${ICON.down}Download</button>
+    <button class="btn btn-ghost btn-sm" data-act="seen-sel">Mark as seen</button>
+    <button class="btn btn-ghost btn-icon" data-act="clear-sel" aria-label="Clear selection">${ICON.x}</button>`;
 }
 
 function alertInline(msg: string) {
@@ -338,7 +566,12 @@ async function choose() {
 
 async function addFiles(paths: string[]) {
   const infos = await invoke<FileInfo[]>('file_info', { paths });
-  const files = infos.filter((f) => f.is_file && f.size > 0)
+  const real = infos.filter((f) => f.is_file && f.size > 0);
+  // backup and lock files are not sent (owner decision 1 Dec 2026)
+  const backups = real.filter((f) => isBackupName(f.name));
+  skippedNote = backups.length ? `Not sent: ${backups.slice(0, 3).map((f) => f.name).join(', ')}${backups.length > 3 ? ` and ${backups.length - 3} more` : ''} (backup files).` : '';
+  renderItems();
+  const files = real.filter((f) => !isBackupName(f.name))
     .map((f) => ({ path: f.path, name: f.name, size: f.size, kind: kindOf(f.name), label: itemName(f.name) }));
   if (!files.length) return;
   if (skipNaming()) { for (const f of files) void send(f.path, f.label, f.kind, null); return; }
@@ -436,26 +669,155 @@ async function download(id: string) {
   renderItems();
 }
 
+const groupBy = (key: string) => lastGroups.find((g) => g.key === key);
+
+function downloadGroup(g: Group) {
+  for (const v of g.items.map(latestDone)) if (v && !downloads.get(v.id)?.path) void download(v.id);
+}
+
+function toggleOpen(key: string) {
+  if (openG.has(key)) openG.delete(key);
+  else {
+    openG.add(key);
+    const ids = (groupBy(key)?.items ?? []).map(latestDone).filter((v): v is Version => !!v && !seen.has(v.id)).map((v) => v.id);
+    if (ids.length) { markSeen(ids); return; }
+  }
+  renderItems();
+}
+
+function openDetails(key: string) {
+  const g = groupBy(key);
+  if (!g) return;
+  const dlg = document.getElementById('details') as HTMLDialogElement;
+  dlg.innerHTML = `<div class="dlg"><div class="dlg-head"><div class="grow"><h2 class="ellipsis">${esc(g.code)}</h2>
+    <span class="small muted">${esc(g.coll.label)} · ${g.versions} version${g.versions === 1 ? '' : 's'}</span></div>
+    <button class="btn btn-ghost btn-icon" data-close aria-label="Close">${ICON.x}</button></div>
+    <div class="versions">${detailsHtml(g)}</div></div>`;
+  dlg.showModal();
+  (dlg.querySelector('[data-close]') as HTMLElement).onclick = () => dlg.close();
+  const ids = g.items.map(latestDone).filter((v): v is Version => !!v && !seen.has(v.id)).map((v) => v.id);
+  if (ids.length) markSeen(ids);
+}
+
 function onItemsClick(e: Event) {
   const t = e.target as HTMLElement;
+  if (t.closest('[data-pick]')) { void choose(); return; }
+  if (t.closest('input.pick')) { e.stopPropagation(); return; }
+  const mn = t.closest<HTMLElement>('[data-menu]');
+  if (mn) { e.stopPropagation(); const r = mn.getBoundingClientRect(); openMenu(mn.dataset.menu!, r.right, r.bottom, mn); return; }
+  const dlg = t.closest<HTMLElement>('[data-dlg]');
+  if (dlg) { e.stopPropagation(); const g = groupBy(dlg.dataset.dlg!); if (g) downloadGroup(g); return; }
   const dl = t.closest<HTMLElement>('[data-dl]');
   if (dl) { e.stopPropagation(); void download(dl.dataset.dl!); return; }
   const rv = t.closest<HTMLElement>('[data-reveal]');
   if (rv) { e.stopPropagation(); invoke('reveal', { path: rv.dataset.reveal! }).catch((err) => alertInline(String(err))); return; }
   const ln = t.closest<HTMLElement>('[data-link]');
   if (ln) { e.stopPropagation(); invoke('open_link', { url: ln.dataset.link! }).catch((err) => alertInline(String(err))); return; }
+  const dt = t.closest<HTMLElement>('[data-details]');
+  if (dt) { openDetails(dt.dataset.details!); return; }
   const op = t.closest<HTMLElement>('[data-open]');
-  if (op) {
-    const id = Number(op.dataset.open);
-    if (open.has(id)) open.delete(id);
-    else {
-      open.add(id);
-      const it = items.find((i) => i.id === id);
-      const l = it && latestDone(it);
-      if (l && !seen.has(l.id)) { markSeen([l.id]); return; }
-    }
-    renderItems();
+  if (op) toggleOpen(op.dataset.open!);
+}
+
+function onItemsChange(e: Event) {
+  const cb = (e.target as HTMLElement).closest<HTMLInputElement>('input.pick');
+  if (!cb) return;
+  if (cb.checked) selected.add(cb.dataset.sel!); else selected.delete(cb.dataset.sel!);
+  cb.closest('.row-wrap, .tile')?.classList.toggle('sel', cb.checked);
+  renderSelbar();
+}
+
+function onItemsContext(e: MouseEvent) {
+  const host = (e.target as HTMLElement).closest<HTMLElement>('[data-g]');
+  if (!host) return;
+  e.preventDefault();
+  openMenu(host.dataset.g!, e.clientX, e.clientY, null);
+}
+
+function onItemsKey(e: KeyboardEvent) {
+  const row = (e.target as HTMLElement).closest<HTMLElement>('.row[data-open]');
+  if (!row || e.target !== row) return;
+  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleOpen(row.dataset.open!); return; }
+  if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) { e.preventDefault(); const r = row.getBoundingClientRect(); openMenu(row.dataset.open!, r.left + 40, r.bottom, row); return; }
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    const all = [...document.querySelectorAll<HTMLElement>('#items .row[data-open]')];
+    all[Math.max(0, Math.min(all.length - 1, all.indexOf(row) + (e.key === 'ArrowDown' ? 1 : -1)))]?.focus();
   }
+}
+
+function onSideClick(e: Event) {
+  const b = (e.target as HTMLElement).closest<HTMLElement>('.nav');
+  if (!b) return;
+  if (b.dataset.view) { view = b.dataset.view as View; coll = null; }
+  else if (b.dataset.coll) { coll = b.dataset.coll; }
+  selected.clear();
+  renderItems();
+  document.getElementById('main')!.scrollTop = 0;
+}
+
+function onSelbarClick(e: Event) {
+  const a = (e.target as HTMLElement).closest<HTMLElement>('[data-act]')?.dataset.act;
+  if (!a) return;
+  const gs = [...selected].map(groupBy).filter((g): g is Group => !!g);
+  if (a === 'dl-sel') gs.forEach(downloadGroup);
+  if (a === 'seen-sel') markSeen(gs.flatMap((g) => g.items.map(latestDone)).filter((v): v is Version => !!v).map((v) => v.id));
+  if (a === 'clear-sel' || a === 'seen-sel' || a === 'dl-sel') { selected.clear(); renderItems(); }
+}
+
+// ---------- row menu (⋮ button and right click) ----------
+let menuKey: string | null = null;
+let menuReturn: HTMLElement | null = null;
+function openMenu(key: string, x: number, y: number, from: HTMLElement | null) {
+  const g = groupBy(key);
+  const m = document.getElementById('menu');
+  if (!g || !m) return;
+  menuKey = key; menuReturn = from;
+  const latest = g.items.map(latestDone).find((v): v is Version => !!v);
+  const path = g.items.map(latestDone).map((v) => v && downloads.get(v.id)?.path).find(Boolean);
+  const unseen = g.items.some((it) => itemStatus(it).unseen);
+  const entries: [string, string][] = [
+    ['download', g.items.length > 1 ? `Download all ${g.items.length} files` : 'Download'],
+    ['details', 'Versions and details'],
+    ...(latest?.link ? [['drive', 'Open in Google Drive'] as [string, string]] : []),
+    ...(path ? [['folder', 'Show in folder'] as [string, string]] : []),
+    ['copy', 'Copy name'],
+    ...(unseen ? [['seen', 'Mark as seen'] as [string, string]] : []),
+    ['select', selected.has(key) ? 'Unselect' : 'Select'],
+  ];
+  m.innerHTML = entries.map(([a, l]) => `<button role="menuitem" data-mact="${a}">${esc(l)}</button>`).join('');
+  m.hidden = false;
+  const w = m.offsetWidth, h = m.offsetHeight;
+  m.style.left = `${Math.max(8, Math.min(x - (from ? w : 0), window.innerWidth - w - 8))}px`;
+  m.style.top = `${Math.max(8, Math.min(y + 4, window.innerHeight - h - 8))}px`;
+  (m.querySelector('button') as HTMLElement | null)?.focus();
+  m.onkeydown = (e) => {
+    const bs = [...m.querySelectorAll<HTMLElement>('button')];
+    const i = bs.indexOf(document.activeElement as HTMLElement);
+    if (e.key === 'ArrowDown') { e.preventDefault(); bs[(i + 1) % bs.length].focus(); }
+    if (e.key === 'ArrowUp') { e.preventDefault(); bs[(i - 1 + bs.length) % bs.length].focus(); }
+    if (e.key === 'Tab') closeMenu();
+  };
+}
+function closeMenu() {
+  const m = document.getElementById('menu');
+  if (!m || m.hidden) return;
+  m.hidden = true; menuKey = null;
+  menuReturn?.focus(); menuReturn = null;
+}
+async function onMenuClick(e: Event) {
+  const a = (e.target as HTMLElement).closest<HTMLElement>('[data-mact]')?.dataset.mact;
+  const g = menuKey ? groupBy(menuKey) : undefined;
+  closeMenu();
+  if (!a || !g) return;
+  const latest = g.items.map(latestDone).find((v): v is Version => !!v);
+  if (a === 'download') downloadGroup(g);
+  if (a === 'details') openDetails(g.key);
+  if (a === 'drive' && latest?.link) invoke('open_link', { url: latest.link }).catch((err) => alertInline(String(err)));
+  if (a === 'folder') { const p = g.items.map(latestDone).map((v) => v && downloads.get(v.id)?.path).find(Boolean); if (p) invoke('reveal', { path: p }).catch((err) => alertInline(String(err))); }
+  if (a === 'copy') { try { await navigator.clipboard.writeText(g.code); alertInline(`Copied “${g.code}”.`); } catch { alertInline('Could not copy the name.'); } }
+  if (a === 'seen') markSeen(g.items.map(latestDone).filter((v): v is Version => !!v).map((v) => v.id));
+  if (a === 'select') { if (selected.has(g.key)) selected.delete(g.key); else selected.add(g.key); renderItems(); }
 }
 
 async function onJobsClick(e: Event) {
@@ -574,7 +936,12 @@ async function main() {
     focusVersion = e.payload;
     seen.add(e.payload);
     const it = items.find((i) => i.versions.some((v) => v.id === e.payload));
-    if (it) { open.add(it.id); filter = 'all'; renderItems(); document.querySelector(`[data-item="${it.id}"]`)?.scrollIntoView({ block: 'center' }); }
+    if (it) {
+      const k = groupKey(it.code);
+      openG.add(k); view = 'recent'; coll = null; query = '';
+      const q = document.getElementById('q') as HTMLInputElement | null; if (q) q.value = '';
+      if (layout === 'grid') { renderItems(); openDetails(k); } else { renderItems(); document.querySelector(`[data-g="${CSS.escape(k)}"]`)?.scrollIntoView({ block: 'center' }); }
+    }
     setTimeout(() => { focusVersion = null; renderItems(); }, 4000);
   });
 
