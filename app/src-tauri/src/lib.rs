@@ -418,6 +418,10 @@ pub fn run() {
                 api.prevent_close();
                 let _ = window.minimize();
             }
+            // the shared list is read once a day in the background; bringing the window to the front reads it now
+            if let WindowEvent::Focused(true) = event {
+                feed::poke();
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_state, register, rename, set_notify, codes, items, file_info, start_upload, upload_list, cancel_upload,

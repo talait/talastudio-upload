@@ -294,6 +294,7 @@ async fn run(app: &AppHandle, job: &mut Job, cancel: &AtomicBool) -> Result<(), 
     let done: Value = api::post(app, &format!("/api/uploads/{id}/done"), &json!({ "file_id": file_id })).await?;
     job.state = "done".into();
     job.bytes = job.size;
+    feed::poke(); // show the new version in the shared list now (the background check is once a day)
     job.stored_name = done.get("name").and_then(|x| x.as_str()).map(String::from).or(job.stored_name.clone());
     emit(app, job);
     let what = format!("{} {} v{:02}", job.code, feed::kind_label(&job.kind), job.version.unwrap_or(0));

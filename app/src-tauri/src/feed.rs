@@ -1,11 +1,16 @@
-//! The shared history: polls /api/feed every few seconds (also while the window is hidden), keeps the merged list,
-//! sends it to the window, drives the notifications for other people's uploads and the tray icon colour.
+//! The shared history: reads /api/feed, keeps the merged list, sends it to the window, drives the notifications for other
+//! people's uploads and the tray icon colour.
+//!
+//! How often (owner decision 1 Dec 2026): once a day in the background. Polling every 5 seconds from 7 PCs, day and night,
+//! used ~89,000 of the account's 100,000 Workers requests per day (Workers Free plan). Besides the daily check, the list is
+//! read when the window is brought to the front and after this PC finishes an upload (at most once per 30 seconds).
 
 use crate::{api, config, toast, tray, uploads};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Default)]
@@ -18,6 +23,20 @@ pub struct FeedState {
 }
 
 pub struct Feed(pub Mutex<FeedState>);
+
+/// Background check interval, and the shortest gap between two reads asked for by the window or an upload.
+const DAILY: Duration = Duration::from_secs(24 * 3600);
+const MIN_GAP: Duration = Duration::from_secs(30);
+
+fn poke_signal() -> &'static Notify {
+    static P: OnceLock<Notify> = OnceLock::new();
+    P.get_or_init(Notify::new)
+}
+
+/// Read the feed soon (window brought to the front, own upload finished, registered or renamed).
+pub fn poke() {
+    poke_signal().notify_one();
+}
 
 pub fn kind_label(k: &str) -> &'static str {
     match k {
@@ -221,26 +240,31 @@ async fn poll_once(app: &AppHandle) -> Result<bool, String> {
 
 /// Forget the cursor so the next poll reloads everything (after registering or renaming).
 pub fn reset(app: &AppHandle) {
-    let st = app.state::<Feed>();
-    let mut g = st.0.lock().unwrap();
-    g.since = None;
-    g.items.clear();
+    {
+        let st = app.state::<Feed>();
+        let mut g = st.0.lock().unwrap();
+        g.since = None;
+        g.items.clear();
+    }
+    poke();
 }
 
 pub fn start(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut failures = 0u32;
+        let mut last: Option<Instant> = None;
         loop {
             let wait = if config::get(&app).token.is_none() {
-                Duration::from_secs(2)
+                Duration::from_secs(2) // not registered yet: checks the local config only, no request
             } else {
+                last = Some(Instant::now());
                 match poll_once(&app).await {
-                    Ok(busy) => {
+                    Ok(_) => {
                         if failures > 0 {
                             let _ = app.emit("online", true);
                         }
                         failures = 0;
-                        Duration::from_secs(if busy { 2 } else { 5 })
+                        DAILY
                     }
                     Err(e) => {
                         failures += 1;
@@ -248,11 +272,22 @@ pub fn start(app: AppHandle) {
                         if failures == 1 {
                             eprintln!("feed: {e}");
                         }
-                        Duration::from_secs((5 * failures as u64).min(60))
+                        // offline or over quota: try again later, never faster than every few minutes after the first tries
+                        Duration::from_secs((60 * failures as u64).min(30 * 60))
                     }
                 }
             };
-            tokio::time::sleep(wait).await;
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = poke_signal().notified() => {
+                    if let Some(t) = last {
+                        let gap = t.elapsed();
+                        if gap < MIN_GAP {
+                            tokio::time::sleep(MIN_GAP - gap).await;
+                        }
+                    }
+                }
+            }
         }
     });
 }
