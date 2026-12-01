@@ -1,4 +1,4 @@
-import { closeClient, one, requestStore, restFeed, sql, type Env } from './db';
+import { closeClient, one, requestStore, restFeed, sql, tooManyConnections, type Env } from './db';
 import { ensureFolder, fileStream, getFile, startResumable, thumbnail } from './google';
 import { verifyGithubOidc } from './oidc';
 import { signInstaller } from './sign';
@@ -8,7 +8,7 @@ import { signInstaller } from './sign';
  * Every /api call carries the PC's device token (Authorization: Bearer …), made once at install by /api/register.
  * The bytes never pass through here on the way up: the PC sends them straight to a Google Drive resumable session.
  */
-const VERSION = '2026-11-27.2';
+const VERSION = '2026-12-01.1';
 
 type Json = Record<string, unknown>;
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -208,10 +208,23 @@ export default {
   async fetch(req: Request, env: Env, ctx: { waitUntil(p: Promise<unknown>): void }): Promise<Response> {
     const url = new URL(req.url);
     const store = { env } as Parameters<typeof closeClient>[0];
+    // Kept for one retry: the body can only be read once.
+    const spare = req.method === 'GET' || req.method === 'HEAD' ? req : req.clone();
     return requestStore.run(store, async () => {
       try {
-        return await route(req, env, url);
+        try {
+          return await route(req, env, url);
+        } catch (e) {
+          // ts_app shares 10 connections with the workspace and MCP Workers (Hyperdrive talastudio-db-app, limit 8 since
+          // 1 Dec 2026). If Postgres still refuses the connection, nothing ran yet: wait a moment and try once more.
+          if (!tooManyConnections(e)) throw e;
+          console.warn('ts_app connection limit reached, retrying', url.pathname);
+          await closeClient(store);
+          await new Promise((r) => setTimeout(r, 400 + Math.random() * 600));
+          return await route(spare, env, url);
+        }
       } catch (e) {
+        if (tooManyConnections(e)) return fail('The server is busy right now. Wait a few seconds and try again.', 503);
         return dbError(e);
       } finally {
         ctx.waitUntil(closeClient(store));

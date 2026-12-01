@@ -37,7 +37,9 @@ export async function restFeed(env: Env, token: string, since: string | null): P
 type Store = { env: Env; app?: postgres.Sql };
 export const requestStore = new AsyncLocalStorage<Store>();
 
-const opts = { max: 3, fetch_types: false, prepare: false, idle_timeout: 5, connect_timeout: 10 } as const;
+// max 1: a request runs its queries one after another on one connection, so "too many connections" can only come from
+// opening that first connection, before any statement ran; the request can then be retried safely (index.ts).
+const opts = { max: 1, fetch_types: false, prepare: false, idle_timeout: 5, connect_timeout: 10 } as const;
 function client(): postgres.Sql {
   const s = requestStore.getStore();
   if (!s) throw new Error('Database used outside a request');
@@ -54,7 +56,14 @@ export const sql = new Proxy(function () { /* target only */ } as unknown as pos
 });
 
 export async function closeClient(s: Store) {
-  await s.app?.end({ timeout: 5 }).catch(() => undefined);
+  const app = s.app; s.app = undefined;
+  await app?.end({ timeout: 5 }).catch(() => undefined);
+}
+
+/** Postgres refused the connection because role ts_app is at its connection limit (SQLSTATE 53300). */
+export function tooManyConnections(e: unknown): boolean {
+  const err = e as { code?: string; message?: string };
+  return err?.code === '53300' || /too many connections/i.test(err?.message ?? '');
 }
 
 /** Call a filedrop.* function that returns one jsonb/bytea value. Hyperdrive does not convert arrays, so only scalars go in. */
