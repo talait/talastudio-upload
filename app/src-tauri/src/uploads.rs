@@ -24,6 +24,8 @@ pub struct Job {
     pub code: String,
     pub kind: String,
     pub note: Option<String>,
+    /// target folder: null = top level, "auto" = the collection folder from the name, or a folder id
+    pub folder: Value,
     /// hashing | starting | uploading | done | duplicate | failed | cancelled
     pub state: String,
     pub bytes: u64,
@@ -78,7 +80,7 @@ pub fn cancel(app: &AppHandle, local_id: &str) {
     }
 }
 
-pub fn start(app: AppHandle, path: String, code: String, kind: String, note: Option<String>) -> Result<Job, String> {
+pub fn start(app: AppHandle, path: String, code: String, kind: String, note: Option<String>, folder: Value) -> Result<Job, String> {
     let meta = std::fs::metadata(&path).map_err(|e| format!("The file cannot be opened: {e}"))?;
     if !meta.is_file() {
         return Err("Send files, not folders.".into());
@@ -95,6 +97,7 @@ pub fn start(app: AppHandle, path: String, code: String, kind: String, note: Opt
         code,
         kind,
         note: note.filter(|n| !n.trim().is_empty()),
+        folder,
         state: "hashing".into(),
         bytes: 0,
         version_id: None,
@@ -197,7 +200,7 @@ async fn run(app: &AppHandle, job: &mut Job, cancel: &AtomicBool) -> Result<(), 
     let start: Value = api::post(
         app,
         "/api/uploads",
-        &json!({ "name": job.name, "size": job.size, "sha256": sha, "mime": mime, "code": job.code, "kind": job.kind, "note": job.note }),
+        &json!({ "name": job.name, "size": job.size, "sha256": sha, "mime": mime, "code": job.code, "kind": job.kind, "note": job.note, "folder_id": job.folder }),
     )
     .await?;
     if let Some(d) = start.get("duplicate") {
@@ -205,13 +208,9 @@ async fn run(app: &AppHandle, job: &mut Job, cancel: &AtomicBool) -> Result<(), 
         job.message = Some(if d.get("uploading").and_then(|x| x.as_bool()).unwrap_or(false) {
             format!("The same file is being uploaded by {}.", d.get("by").and_then(|x| x.as_str()).unwrap_or("someone else"))
         } else {
-            format!(
-                "Already there: {} {} v{:02}, uploaded by {}. Not uploaded again.",
-                d.get("code").and_then(|x| x.as_str()).unwrap_or(""),
-                feed::kind_label(d.get("kind").and_then(|x| x.as_str()).unwrap_or("")),
-                d.get("version").and_then(|x| x.as_i64()).unwrap_or(0),
-                d.get("by").and_then(|x| x.as_str()).unwrap_or("")
-            )
+            let name = d.get("name").and_then(|x| x.as_str()).unwrap_or("");
+            let folder = d.get("folder").and_then(|x| x.as_str()).map(|f| format!(" in {f}")).unwrap_or_default();
+            format!("Already there{folder}: {name}, uploaded by {}. Not uploaded again.", d.get("by").and_then(|x| x.as_str()).unwrap_or("someone"))
         });
         emit(app, job);
         return Ok(());

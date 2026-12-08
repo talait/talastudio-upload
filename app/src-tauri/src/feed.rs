@@ -1,4 +1,4 @@
-//! The shared history: reads /api/feed, keeps the merged list, sends it to the window, drives the notifications for other
+//! The shared history: reads /api/v2/feed (folders + entries), keeps the merged list, sends it to the window, drives the notifications for other
 //! people's uploads and the tray icon colour.
 //!
 //! How often (owner decision 8 Dec 2026, replaces the once-a-day check of 1 Dec): every 2 minutes during working hours
@@ -19,6 +19,8 @@ use tauri::{AppHandle, Emitter, Manager};
 #[derive(Default)]
 pub struct FeedState {
     pub items: BTreeMap<i64, Value>,
+    folders: Vec<Value>,
+    folders_json: String,
     since: Option<String>,
     initialized: bool,
     /// version id → last progress percent shown (-1 = finished notification shown)
@@ -62,6 +64,18 @@ pub fn poke() {
     poke_signal().notify_one();
 }
 
+fn now_flag() -> &'static std::sync::atomic::AtomicBool {
+    static F: OnceLock<std::sync::atomic::AtomicBool> = OnceLock::new();
+    F.get_or_init(|| std::sync::atomic::AtomicBool::new(false))
+}
+
+/// Read the feed right away, without the 30-second gap: after a change made in this window (new folder, link, note,
+/// rename, move, hide), so the person sees it at once.
+pub fn poke_now() {
+    now_flag().store(true, std::sync::atomic::Ordering::SeqCst);
+    poke_signal().notify_one();
+}
+
 pub fn kind_label(k: &str) -> &'static str {
     match k {
         "render" => "render",
@@ -86,6 +100,14 @@ fn n(v: &Value, k: &str) -> f64 {
     v.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0)
 }
 
+pub fn folders(app: &AppHandle) -> Vec<Value> {
+    app.state::<Feed>().0.lock().unwrap().folders.clone()
+}
+
+fn hidden(item: &Value) -> bool {
+    item.get("hidden").and_then(|x| x.as_bool()).unwrap_or(false)
+}
+
 pub fn snapshot(app: &AppHandle) -> Vec<Value> {
     let st = app.state::<Feed>();
     let g = st.0.lock().unwrap();
@@ -96,6 +118,9 @@ pub fn snapshot(app: &AppHandle) -> Vec<Value> {
 
 /// Item has something this PC has not downloaded yet (newest done version made by someone else).
 pub fn is_new_for(item: &Value, me: &str) -> bool {
+    if hidden(item) {
+        return false;
+    }
     let versions = item.get("versions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let latest = versions.iter().find(|v| s(v, "status") == "done");
     match latest {
@@ -160,12 +185,8 @@ fn notify(app: &AppHandle, item: &Value, v: &Value, me: &str) {
         || (cfg.notify == "downloaded" && !downloaded_any(item, me));
 
     let who = s(v, "by");
-    let what = format!(
-        "{} {} v{:02}",
-        s(item, "code"),
-        kind_label(s(item, "kind")),
-        v.get("version").and_then(|x| x.as_i64()).unwrap_or(0)
-    );
+    let what = if s(item, "name").is_empty() { s(v, "original_name").to_string() } else { s(item, "name").to_string() };
+    let earlier = item.get("versions").and_then(|x| x.as_array()).map(|vs| vs.iter().any(|x| s(x, "status") == "done" && s(x, "id") != id)).unwrap_or(false);
     let size = n(v, "size").max(1.0);
     let done_bytes = n(v, "progress");
     let pct = ((done_bytes / size) * 100.0).floor() as i64;
@@ -175,7 +196,7 @@ fn notify(app: &AppHandle, item: &Value, v: &Value, me: &str) {
                 return;
             }
             let vs = format!("{} of {}", mb(done_bytes), mb(size));
-            let p = toast::Progress { title: s(v, "name"), status: "Uploading…", value: done_bytes / size, value_string: &vs };
+            let p = toast::Progress { title: &what, status: "Uploading…", value: done_bytes / size, value_string: &vs };
             match shown {
                 None => {
                     toast::progress_show(&id, &format!("{who} is uploading {what}"), &mb(size), &p);
@@ -194,8 +215,8 @@ fn notify(app: &AppHandle, item: &Value, v: &Value, me: &str) {
             }
             if !muted {
                 let note = s(v, "note");
-                let line = if note.is_empty() { format!("{} · {}", s(v, "name"), mb(size)) } else { note.to_string() };
-                toast::done(&id, &format!("{who} uploaded {what}"), &line, true);
+                let line = if note.is_empty() { mb(size) } else { note.to_string() };
+                toast::done(&id, &format!("{who} {} {what}", if earlier { "updated" } else { "uploaded" }), &line, true);
             } else if shown.is_some() {
                 toast::remove(&id);
             }
@@ -214,12 +235,13 @@ fn notify(app: &AppHandle, item: &Value, v: &Value, me: &str) {
 async fn poll_once(app: &AppHandle) -> Result<(bool, bool), String> {
     let since = app.state::<Feed>().0.lock().unwrap().since.clone();
     let path = match &since {
-        Some(t) => format!("/api/feed?since={}", t.replace('+', "%2B").replace(':', "%3A")),
-        None => "/api/feed".to_string(),
+        Some(t) => format!("/api/v2/feed?since={}", t.replace('+', "%2B").replace(':', "%3A")),
+        None => "/api/v2/feed".to_string(),
     };
     let res: Value = api::get(app, &path).await?;
     let me = s(&res, "device_id").to_string();
     let changed: Vec<Value> = res.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let mut folders_changed = false;
     let first;
     {
         let st = app.state::<Feed>();
@@ -231,9 +253,18 @@ async fn poll_once(app: &AppHandle) -> Result<(bool, bool), String> {
             }
         }
         g.since = res.get("server_time").and_then(|x| x.as_str()).map(String::from);
+        if let Some(f) = res.get("folders").and_then(|x| x.as_array()) {
+            let j = serde_json::to_string(f).unwrap_or_default();
+            if j != g.folders_json {
+                g.folders = f.clone();
+                g.folders_json = j;
+                folders_changed = true;
+            }
+        }
         if first {
             // what was already there when the app opened does not pop up; only what happens from now on
             for it in &changed {
+                g.toasts.insert(format!("e{}", it.get("id").and_then(|x| x.as_i64()).unwrap_or(0)), -1);
                 for v in it.get("versions").and_then(|x| x.as_array()).cloned().unwrap_or_default() {
                     let st = s(&v, "status");
                     if st == "done" || st == "uploading" {
@@ -246,6 +277,22 @@ async fn poll_once(app: &AppHandle) -> Result<(bool, bool), String> {
     }
     if !first {
         for it in &changed {
+            if hidden(it) {
+                continue;
+            }
+            let t = s(it, "type");
+            if t == "link" || t == "note" {
+                let key = format!("e{}", it.get("id").and_then(|x| x.as_i64()).unwrap_or(0));
+                let st = app.state::<Feed>();
+                let fresh = st.0.lock().unwrap().toasts.insert(key, -1).is_none();
+                let cfg = config::get(app);
+                let muted = cfg.notify != "all" || cfg.paused_until > config::now_secs();
+                if fresh && s(it, "by_id") != me && !muted {
+                    let what = if t == "link" { "added a link" } else { "added a note" };
+                    toast::simple(&format!("{} {what}", s(it, "by")), s(it, "name"));
+                }
+                continue;
+            }
             for v in it.get("versions").and_then(|x| x.as_array()).cloned().unwrap_or_default() {
                 if s(&v, "device_id") != me {
                     notify(app, it, &v, &me);
@@ -256,6 +303,9 @@ async fn poll_once(app: &AppHandle) -> Result<(bool, bool), String> {
     let busy = snapshot(app).iter().any(|i| {
         i.get("versions").and_then(|v| v.as_array()).map(|vs| vs.iter().any(|v| s(v, "status") == "uploading")).unwrap_or(false)
     });
+    if first || folders_changed {
+        let _ = app.emit("folders", folders(app));
+    }
     if first || !changed.is_empty() {
         let _ = app.emit("items", snapshot(app));
     }
@@ -270,6 +320,7 @@ pub fn reset(app: &AppHandle) {
         let mut g = st.0.lock().unwrap();
         g.since = None;
         g.items.clear();
+        g.folders_json.clear();
     }
     poke();
 }
@@ -312,6 +363,9 @@ pub fn start(app: AppHandle) {
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
                 _ = poke_signal().notified() => {
+                    if now_flag().swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        continue;
+                    }
                     if let Some(t) = last {
                         let gap = t.elapsed();
                         if gap < MIN_GAP {

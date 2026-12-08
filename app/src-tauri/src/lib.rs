@@ -131,8 +131,63 @@ fn file_info(paths: Vec<String>) -> Vec<FileInfo> {
 }
 
 #[tauri::command]
-fn start_upload(app: AppHandle, path: String, code: String, kind: String, note: Option<String>) -> Result<uploads::Job, String> {
-    uploads::start(app, path, code, kind, note)
+fn start_upload(app: AppHandle, path: String, code: String, kind: String, note: Option<String>, folder: Option<Value>) -> Result<uploads::Job, String> {
+    uploads::start(app, path, code, kind, note, folder.unwrap_or(Value::String("auto".into())))
+}
+
+#[tauri::command]
+fn folders(app: AppHandle) -> Vec<Value> {
+    feed::folders(&app)
+}
+
+/// Folder, link, note, rename, move and hide calls of the window (only /api/v2/ addresses); the list is read again after.
+#[tauri::command]
+async fn api(app: AppHandle, method: String, path: String, body: Option<Value>) -> Result<Value, String> {
+    if !path.starts_with("/api/v2/") || path.contains("..") {
+        return Err("Not allowed.".into());
+    }
+    let out: Value = if method == "GET" { api::get(&app, &path).await? } else { api::post(&app, &path, &body.unwrap_or(json!({}))).await? };
+    if method != "GET" {
+        feed::poke_now();
+    }
+    Ok(out)
+}
+
+/// Open a link someone saved (web addresses only) in the default browser.
+#[tauri::command]
+fn open_url(app: AppHandle, url: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("Only web addresses can be opened.".into());
+    }
+    app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+}
+
+/// Open a downloaded file with its usual program.
+#[tauri::command]
+fn open_file(app: AppHandle, path: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let dir = app.path().download_dir().map_err(|e| e.to_string())?.join("TalaStudio");
+    let p = std::path::Path::new(&path);
+    if !p.starts_with(&dir) || !p.is_file() {
+        return Err("This file is not in Downloads\\TalaStudio any more.".into());
+    }
+    app.opener().open_path(path, None::<&str>).map_err(|e| e.to_string())
+}
+
+/// A picture pasted with Ctrl+V, saved to a temporary file so it can be uploaded like any other file.
+#[tauri::command]
+fn save_paste(app: AppHandle, name: String, data: String) -> Result<String, String> {
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).map_err(|e| e.to_string())?;
+    if bytes.is_empty() || bytes.len() > 60 * 1024 * 1024 {
+        return Err("The pasted picture is empty or too large.".into());
+    }
+    let safe: String = name.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) || c.is_control() { '_' } else { c }).take(120).collect();
+    let dir = app.path().temp_dir().map_err(|e| e.to_string())?.join("TalaStudio Upload");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(if safe.is_empty() { "Screenshot.png".to_string() } else { safe });
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -426,7 +481,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_state, register, rename, set_notify, codes, items, file_info, start_upload, upload_list, cancel_upload,
-            dismiss_upload, set_note, download, preview, check_update, open_link, reveal, mark_seen
+            dismiss_upload, set_note, download, preview, check_update, open_link, reveal, mark_seen, folders, api, open_url,
+            open_file, save_paste
         ])
         .run(tauri::generate_context!())
         .expect("error while running TalaStudio Upload");
