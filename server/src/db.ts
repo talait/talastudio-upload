@@ -18,12 +18,12 @@ export type Env = {
  * updates the device's last_seen_at and PostgREST runs GET read-only. Errors keep the database code (28000 = unknown
  * device) so dbError() answers exactly as on the Hyperdrive path.
  */
-export async function restFeed(env: Env, token: string, since: string | null): Promise<unknown> {
-  const res = await fetch(`${env.SUPABASE_URL!.replace(/\/+$/, '')}/rest/v1/rpc/filedrop_feed`, {
+export async function restFeed(env: Env, token: string, since: string | null, fn = 'filedrop_feed'): Promise<unknown> {
+  const res = await fetch(`${env.SUPABASE_URL!.replace(/\/+$/, '')}/rest/v1/rpc/${fn}`, {
     method: 'POST',
     headers: { apikey: env.SUPABASE_SECRET_KEY!, 'content-type': 'application/json', accept: 'application/json' },
     body: JSON.stringify({ p_token: token, p_since: since }),
-    signal: AbortSignal.timeout(10_000),
+    signal: AbortSignal.timeout(15_000),
   });
   const text = await res.text();
   let body: unknown;

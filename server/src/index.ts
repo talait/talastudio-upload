@@ -1,5 +1,5 @@
 import { closeClient, one, requestStore, restFeed, sql, tooManyConnections, type Env } from './db';
-import { ensureFolder, fileStream, getFile, startResumable, thumbnail } from './google';
+import { createTextFile, ensureFolder, fileStream, getFile, startResumable, thumbnail } from './google';
 import { verifyGithubOidc } from './oidc';
 import { signInstaller } from './sign';
 
@@ -8,7 +8,7 @@ import { signInstaller } from './sign';
  * Every /api call carries the PC's device token (Authorization: Bearer …), made once at install by /api/register.
  * The bytes never pass through here on the way up: the PC sends them straight to a Google Drive resumable session.
  */
-const VERSION = '2026-12-01.1';
+const VERSION = '2026-12-08.1';
 
 type Json = Record<string, unknown>;
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
@@ -48,9 +48,76 @@ const cmp = (a: string, b: string) => {
 const contentDisposition = (name: string) =>
   `attachment; filename="${name.replace(/[^\x20-\x7e]|["\\]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(name)}`;
 
+/** Folder argument for filedrop.*: '' = top level, 'auto' = the collection folder from the name, or a folder id. */
+function folderArg(v: unknown): string {
+  if (v === null || v === undefined || v === '') return '';
+  if (v === 'auto') return 'auto';
+  const n = Number(v);
+  if (!Number.isSafeInteger(n) || n <= 0) throw new HttpError(400, 'Unknown folder.');
+  return String(n);
+}
+const idOf = (s: string) => { const n = Number(s); if (!Number.isSafeInteger(n) || n <= 0) throw new HttpError(404, 'Not found.'); return n; };
+
+const decodeHtml = (s: string) => s.replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+  .replace(/&#(\d+);/g, (_, n: string) => String.fromCharCode(Number(n))).replace(/\s+/g, ' ').trim();
+
+/** Title of a web page for a pasted link (the head of the page only, at most 200 KB, 6 s). */
+async function linkPreview(target: string): Promise<{ url: string; title: string | null; site: string }> {
+  let u: URL;
+  try { u = new URL(target.trim()); } catch { throw new HttpError(400, 'Paste a full web address (https://…).'); }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new HttpError(400, 'Paste a full web address (https://…).');
+  const site = u.hostname.replace(/^www\./, '');
+  const res = await fetch(u.toString(), {
+    headers: { 'user-agent': 'Mozilla/5.0 (compatible; TalaStudioUpload/1.0; +https://upload.talastudio.net)', accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5' },
+    redirect: 'follow', signal: AbortSignal.timeout(6000),
+  }).catch(() => null);
+  if (!res || !res.ok || !/html/i.test(res.headers.get('content-type') ?? '') || !res.body) return { url: u.toString(), title: null, site };
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let html = '';
+  let got = 0;
+  while (got < 200_000) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    got += value.length;
+    html += dec.decode(value, { stream: true });
+    if (/<\/head>/i.test(html)) break;
+  }
+  reader.cancel().catch(() => undefined);
+  const meta = (prop: string) =>
+    html.match(new RegExp(`<meta[^>]+(?:property|name)=["']${prop}["'][^>]*content=["']([^"']{1,400})`, 'i'))?.[1] ??
+    html.match(new RegExp(`<meta[^>]+content=["']([^"']{1,400})["'][^>]*(?:property|name)=["']${prop}["']`, 'i'))?.[1];
+  const title = meta('og:title') ?? html.match(/<title[^>]*>([^<]{1,300})<\/title>/i)?.[1];
+  const siteName = meta('og:site_name');
+  return { url: u.toString(), title: title ? decodeHtml(title).slice(0, 200) || null : null, site: siteName ? decodeHtml(siteName).slice(0, 80) : site };
+}
+
+/** A note's text copy on Drive, TALASTUDIO ASSETS/_UPLOAD/_NOTES/ (a new file every save; never overwritten). */
+async function saveNoteCopy(token: string, r: Json, text: string): Promise<void> {
+  try {
+    const driveId = String(r.drive_id ?? ''), root = String(r.drive_root ?? '');
+    if (!driveId || !root) return;
+    let parent = root;
+    for (const f of ['_UPLOAD', '_NOTES']) parent = await ensureFolder(f, parent, driveId);
+    const now = new Date();
+    const stamp = now.toISOString().slice(0, 16).replace('T', ' ').replace(':', '');
+    const title = String(r.title ?? 'Note');
+    const safe = title.replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_').slice(0, 100);
+    const f = await createTextFile({
+      name: `${safe} ${stamp}.txt`, parentId: parent, text: `${title}\n\n${text}\n\n— ${String(r.by ?? '')}, ${now.toISOString()}\n`,
+      description: `Note from the TalaStudio Upload app by ${String(r.by ?? '')}.`,
+      appProperties: { ts_source: 'filedrop_note', ts_item: String(r.id) },
+    });
+    await sql`select filedrop.entry_set_drive(${token}, ${Number(r.id)}, ${f.id}, ${f.webViewLink ?? null})`;
+  } catch (e) {
+    console.error(`note copy to Drive failed: ${(e as Error).message}`);
+  }
+}
+
 async function route(req: Request, env: Env, url: URL): Promise<Response> {
   const p = url.pathname;
   const m = (re: RegExp) => re.exec(p);
+  let r0: RegExpExecArray | null;
 
   if (p === '/' && req.method === 'GET') return new Response(`TalaStudio upload server ${VERSION}\n`, { headers: { 'content-type': 'text/plain' } });
 
@@ -91,14 +158,82 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
     return r;
   }
 
+  // ---- app 0.2: folders, links, notes, rename / move / hide (everyone may; every change is logged) ----
+  if (p === '/api/v2/feed' && req.method === 'GET') {
+    const since = url.searchParams.get('since');
+    const s = since && !Number.isNaN(Date.parse(since)) ? new Date(since).toISOString() : null;
+    const token = bearer(req);
+    let via = 'hyperdrive';
+    if (env.SUPABASE_URL && env.SUPABASE_SECRET_KEY) {
+      try {
+        const r = json(await restFeed(env, token, s, 'filedrop_feed2'));
+        r.headers.set('x-feed-via', 'rest');
+        return r;
+      } catch (e) {
+        if (typeof (e as { code?: unknown }).code === 'string') throw e;
+        console.error(`feed2: REST failed, using Hyperdrive: ${(e as Error).message}`);
+        via = 'hyperdrive-fallback';
+      }
+    }
+    const r = json(await one(sql`select filedrop.feed2(${token}, ${s}::timestamptz) as r`));
+    r.headers.set('x-feed-via', via);
+    return r;
+  }
+  if (p === '/api/v2/link-preview' && req.method === 'GET') {
+    await sql`select filedrop.me(${bearer(req)}, ${appVersion(req)})`;
+    return json(await linkPreview(url.searchParams.get('url') ?? ''));
+  }
+  if (p === '/api/v2/folders' && req.method === 'POST') {
+    const b = await body(req);
+    return json(await one(sql`select filedrop.folder_create(${bearer(req)}, ${folderArg(b.parent_id)}, ${String(b.name ?? '').slice(0, 200)}) as r`));
+  }
+  r0 = m(/^\/api\/v2\/folders\/([^/]+)$/);
+  if (r0 && req.method === 'POST') {
+    const token = bearer(req), id = idOf(r0[1]), b = await body(req);
+    if (typeof b.name === 'string') await sql`select filedrop.folder_rename(${token}, ${id}, ${b.name.slice(0, 200)})`;
+    if ('parent_id' in b) await sql`select filedrop.folder_move(${token}, ${id}, ${folderArg(b.parent_id)})`;
+    if (typeof b.hidden === 'boolean') await sql`select filedrop.folder_hide(${token}, ${id}, ${b.hidden})`;
+    return json({ ok: true, id });
+  }
+  r0 = m(/^\/api\/v2\/entries\/([^/]+)$/);
+  if (r0 && req.method === 'POST') {
+    const token = bearer(req), id = idOf(r0[1]), b = await body(req);
+    if ('name' in b) await sql`select filedrop.entry_rename(${token}, ${id}, ${b.name == null ? '' : String(b.name).slice(0, 250)})`;
+    if ('folder_id' in b) await sql`select filedrop.entry_move(${token}, ${id}, ${folderArg(b.folder_id)})`;
+    if (typeof b.hidden === 'boolean') await sql`select filedrop.entry_hide(${token}, ${id}, ${b.hidden})`;
+    return json({ ok: true, id });
+  }
+  if (p === '/api/v2/links' && req.method === 'POST') {
+    const b = await body(req);
+    return json(await one(sql`select filedrop.link_add(${bearer(req)}, ${folderArg(b.folder_id)}, ${String(b.url ?? '').slice(0, 2100)},
+      ${String(b.title ?? '').slice(0, 250)}, ${String(b.note ?? '').slice(0, 20000)}) as r`));
+  }
+  if (p === '/api/v2/notes' && req.method === 'POST') {
+    const token = bearer(req), b = await body(req);
+    const text = String(b.body ?? '').slice(0, 20000);
+    const r = await one<Json>(sql`select filedrop.note_add(${token}, ${folderArg(b.folder_id)}, ${String(b.title ?? '').slice(0, 250)}, ${text}) as r`);
+    await saveNoteCopy(token, r, text);
+    return json({ id: r.id, title: r.title });
+  }
+  r0 = m(/^\/api\/v2\/notes\/([^/]+)$/);
+  if (r0 && req.method === 'POST') {
+    const token = bearer(req), b = await body(req);
+    const text = String(b.body ?? '').slice(0, 20000);
+    const r = await one<Json>(sql`select filedrop.note_update(${token}, ${idOf(r0[1])}, ${String(b.title ?? '').slice(0, 250)}, ${text}) as r`);
+    await saveNoteCopy(token, r, text);
+    return json({ id: r.id, title: r.title });
+  }
+
   // ---- uploads ----
   if (p === '/api/uploads' && req.method === 'POST') {
     const token = bearer(req);
     const b = await body(req);
     const size = Number(b.size);
     if (!Number.isSafeInteger(size) || size <= 0) throw new HttpError(400, 'Invalid file size.');
-    const start = await one<Json>(sql`select filedrop.upload_start(${token}, ${String(b.name ?? '').slice(0, 255)}, ${size}, ${String(b.sha256 ?? '')},
-      ${String(b.mime ?? 'application/octet-stream').slice(0, 120)}, ${String(b.code ?? '')}, ${String(b.kind ?? 'other')}, ${b.note ? String(b.note) : null}) as r`);
+    // apps 0.2+ send folder_id (null = top level, 'auto', or a folder id); 0.1.x send none → the automatic folder
+    const folder = 'folder_id' in b ? folderArg(b.folder_id) : 'auto';
+    const start = await one<Json>(sql`select filedrop.upload_start2(${token}, ${String(b.name ?? '').slice(0, 255)}, ${size}, ${String(b.sha256 ?? '')},
+      ${String(b.mime ?? 'application/octet-stream').slice(0, 120)}, ${String(b.code ?? '')}, ${String(b.kind ?? 'other')}, ${b.note ? String(b.note) : null}, ${folder}) as r`);
     if (start.duplicate) return json(start);
     const id = String(start.version_id);
     try {
@@ -112,7 +247,7 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
         appProperties: { ts_source: 'filedrop', ts_version_id: id, ts_item: String(start.code).slice(0, 100) },
       });
       await sql`select filedrop.upload_session(${token}, ${id}::uuid, ${session}, ${driveId})`;
-      return json({ version_id: id, version: start.version, code: start.code, kind: start.kind, stored_name: start.stored_name, session_url: session });
+      return json({ version_id: id, version: start.version, item_id: start.item_id, folder_id: start.folder_id, code: start.code, kind: start.kind, stored_name: start.stored_name, session_url: session });
     } catch (e) {
       await sql`select filedrop.upload_fail(${token}, ${id}::uuid, false, ${(e as Error).message.slice(0, 280)})`.catch(() => undefined);
       throw new HttpError(502, `Could not open the upload to Google Drive: ${(e as Error).message.slice(0, 200)}`);

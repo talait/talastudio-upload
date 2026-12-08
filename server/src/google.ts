@@ -113,3 +113,16 @@ export async function thumbnail(id: string, size = 480): Promise<Response | null
   const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
   return res.ok ? res : null;
 }
+
+/** A small text file (a note's copy), uploaded in one request. Never overwrites: every save is a new file. */
+export async function createTextFile(o: { name: string; parentId: string; text: string; description?: string; appProperties?: Record<string, string> }): Promise<DriveFile> {
+  const boundary = `ts${crypto.randomUUID().replace(/-/g, '')}`;
+  const meta = JSON.stringify({ name: o.name, parents: [o.parentId], mimeType: 'text/plain', description: o.description, appProperties: o.appProperties });
+  const body = `--${boundary}\r\ncontent-type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n--${boundary}\r\ncontent-type: text/plain; charset=UTF-8\r\n\r\n${o.text}\r\n--${boundary}--`;
+  const res = await gfetch(`${UPLOAD}/files?uploadType=multipart&supportsAllDrives=true&fields=${FILE_FIELDS}`, {
+    method: 'POST',
+    headers: { 'content-type': `multipart/related; boundary=${boundary}` },
+    body,
+  });
+  return (await res.json()) as DriveFile;
+}
