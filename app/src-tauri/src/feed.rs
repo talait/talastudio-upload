@@ -1,9 +1,12 @@
 //! The shared history: reads /api/feed, keeps the merged list, sends it to the window, drives the notifications for other
 //! people's uploads and the tray icon colour.
 //!
-//! How often (owner decision 1 Dec 2026): once a day in the background. Polling every 5 seconds from 7 PCs, day and night,
-//! used ~89,000 of the account's 100,000 Workers requests per day (Workers Free plan). Besides the daily check, the list is
-//! read when the window is brought to the front and after this PC finishes an upload (at most once per 30 seconds).
+//! How often (owner decision 8 Dec 2026, replaces the once-a-day check of 1 Dec): every 2 minutes during working hours
+//! (Monday–Saturday 07:00–19:00 WIB), every 20 seconds while someone's upload is running (so the progress notification
+//! moves), and once an hour outside working hours. About 3,000 requests a day for 7 PCs. Polling every 5 seconds day and
+//! night used ~89,000 of the account's 100,000 Workers requests per day (Workers Free plan), so do not go back near that.
+//! The list is also read when the window is brought to the front and after this PC finishes an upload (at most once per
+//! 30 seconds).
 
 use crate::{api, config, toast, tray, uploads};
 use serde_json::Value;
@@ -24,9 +27,30 @@ pub struct FeedState {
 
 pub struct Feed(pub Mutex<FeedState>);
 
-/// Background check interval, and the shortest gap between two reads asked for by the window or an upload.
-const DAILY: Duration = Duration::from_secs(24 * 3600);
+/// Background check intervals, and the shortest gap between two reads asked for by the window or an upload.
+const WORK: Duration = Duration::from_secs(120);
+const BUSY: Duration = Duration::from_secs(20);
+const OFF_HOURS: Duration = Duration::from_secs(3600);
 const MIN_GAP: Duration = Duration::from_secs(30);
+
+/// Monday–Saturday 07:00–19:00 in WIB (UTC+7; Indonesia has no daylight saving).
+fn working_hours() -> bool {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) + 7 * 3600;
+    let hour = (secs / 3600) % 24;
+    let weekday = (secs / 86_400 + 4) % 7; // 1 Jan 1970 was a Thursday; 0 = Sunday
+    weekday != 0 && (7..19).contains(&hour)
+}
+
+/// Wait before the next background read: fast while an upload is running, every 2 minutes at work, hourly otherwise.
+fn next_wait(busy: bool) -> Duration {
+    if busy {
+        BUSY
+    } else if working_hours() {
+        WORK
+    } else {
+        OFF_HOURS
+    }
+}
 
 fn poke_signal() -> &'static Notify {
     static P: OnceLock<Notify> = OnceLock::new();
@@ -186,7 +210,8 @@ fn notify(app: &AppHandle, item: &Value, v: &Value, me: &str) {
     }
 }
 
-async fn poll_once(app: &AppHandle) -> Result<bool, String> {
+/// Ok((an upload is running somewhere, this read brought changes)).
+async fn poll_once(app: &AppHandle) -> Result<(bool, bool), String> {
     let since = app.state::<Feed>().0.lock().unwrap().since.clone();
     let path = match &since {
         Some(t) => format!("/api/feed?since={}", t.replace('+', "%2B").replace(':', "%3A")),
@@ -235,7 +260,7 @@ async fn poll_once(app: &AppHandle) -> Result<bool, String> {
         let _ = app.emit("items", snapshot(app));
     }
     refresh_tray(app);
-    Ok(busy)
+    Ok((busy, !changed.is_empty()))
 }
 
 /// Forget the cursor so the next poll reloads everything (after registering or renaming).
@@ -253,18 +278,25 @@ pub fn start(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut failures = 0u32;
         let mut last: Option<Instant> = None;
+        // fast reads only while the running upload keeps moving: an upload stuck at "uploading" (PC switched off; the server
+        // marks it failed after 30 minutes) would otherwise keep every PC reading every 20 seconds
+        let mut last_change: Option<Instant> = None;
         loop {
             let wait = if config::get(&app).token.is_none() {
                 Duration::from_secs(2) // not registered yet: checks the local config only, no request
             } else {
                 last = Some(Instant::now());
                 match poll_once(&app).await {
-                    Ok(_) => {
+                    Ok((busy, changed)) => {
                         if failures > 0 {
                             let _ = app.emit("online", true);
                         }
                         failures = 0;
-                        DAILY
+                        if changed {
+                            last_change = Some(Instant::now());
+                        }
+                        let moving = last_change.map(|t| t.elapsed() < Duration::from_secs(180)).unwrap_or(false);
+                        next_wait(busy && moving)
                     }
                     Err(e) => {
                         failures += 1;

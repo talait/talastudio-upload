@@ -170,8 +170,10 @@ async function route(req: Request, env: Env, url: URL): Promise<Response> {
 
   // ---- app updates (Tauri updater) ----
   if (p === '/app/update' && req.method === 'GET') {
-    const latest = await one<Json | null>(sql`select filedrop.release_latest(${bearer(req)}) as r`);
     const current = (url.searchParams.get('current') ?? '0.0.0').replace(/^v/, '');
+    // the app asks here every hour with its real version; record it (filedrop.devices.app_version was only set at install)
+    if (/^\d+\.\d+\.\d+$/.test(current)) await sql`select filedrop.me(${bearer(req)}, ${current})`;
+    const latest = await one<Json | null>(sql`select filedrop.release_latest(${bearer(req)}) as r`);
     if (!latest || cmp(String(latest.version), current) <= 0) return new Response(null, { status: 204 });
     return json({
       version: latest.version, notes: latest.notes ?? '', pub_date: latest.pub_date, signature: latest.signature,

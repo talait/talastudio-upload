@@ -407,7 +407,8 @@ pub fn run() {
                     if let Err(e) = update_now(&h, false).await {
                         eprintln!("update: {e}");
                     }
-                    tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+                    // hourly, so a new version reaches every PC within an hour (7 PCs × 24 = 168 small requests a day)
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
                 }
             });
             Ok(())
